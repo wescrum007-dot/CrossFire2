@@ -1,0 +1,177 @@
+const http = require('http'), fs = require('fs'), path = require('path');
+const { WebSocketServer } = require('ws');
+
+// Change prices and damage here
+const GUNS = [
+  { name: 'Pistol',  price: 0,   dmg: 20, delay: 350,  pellets: 1, spread: 0,   auto: false, color: 0x8899aa, len: 0.18 },
+  { name: 'SMG',     price: 200, dmg: 12, delay: 110,  pellets: 1, spread: 0.03, auto: true, color: 0x3ddc97, len: 0.3 },
+  { name: 'Shotgun', price: 400, dmg: 11, delay: 900,  pellets: 8, spread: 0.1, auto: false, color: 0xff9f1c, len: 0.45 },
+  { name: 'Sniper',  price: 800, dmg: 90, delay: 1400, pellets: 1, spread: 0,   auto: false, color: 0xb388ff, len: 0.7 },
+  { name: 'Revolver', price: 150, dmg: 45, delay: 700, pellets: 1, spread: 0.01, auto: false, color: 0xd4a373, len: 0.22 },
+  { name: 'Lever rifle', price: 300, dmg: 55, delay: 800, pellets: 1, spread: 0, auto: false, color: 0x8d5524, len: 0.55 },
+  { name: 'Minigun', price: 1000, dmg: 8, delay: 60, pellets: 1, spread: 0.08, auto: true, color: 0x555555, len: 0.6 },
+  { name: 'Railgun', price: 1500, dmg: 100, delay: 2500, pellets: 1, spread: 0, auto: false, color: 0x00e5ff, len: 0.8 },
+  { name: 'Dual pistols', price: 250, dmg: 18, delay: 180, pellets: 1, spread: 0.01, auto: false, color: 0xadb5bd, len: 0.18, dual: true },
+  { name: 'Burst rifle', price: 350, dmg: 18, delay: 600, pellets: 3, spread: 0.02, auto: false, color: 0x386641, len: 0.5 },
+  { name: 'Tactical SMG', price: 500, dmg: 14, delay: 80, pellets: 1, spread: 0.02, auto: true, color: 0x2b2d42, len: 0.32 },
+  { name: 'Crossbow', price: 450, dmg: 75, delay: 1200, pellets: 1, spread: 0, auto: false, color: 0x6f4518, len: 0.4 },
+  { name: 'Energy blaster', price: 700, dmg: 30, delay: 300, pellets: 1, spread: 0, auto: true, color: 0xf72585, len: 0.35 },
+  { name: 'Flamethrower', price: 600, dmg: 5, delay: 80, pellets: 3, spread: 0.3, auto: true, color: 0xff5400, len: 0.4, range: 6 },
+  { name: 'Freeze gun', price: 650, dmg: 10, delay: 500, pellets: 1, spread: 0, auto: false, color: 0xade8f4, len: 0.35, slow: true },
+  { name: 'Grenade launcher', price: 900, dmg: 70, delay: 1300, pellets: 6, spread: 0, auto: false, color: 0x606c38, len: 0.4, splash: 2.5 },
+  { name: 'Boomerang', price: 550, dmg: 50, delay: 1200, pellets: 1, spread: 0, auto: false, color: 0xe85d04, len: 0.16, range: 14 },
+  { name: 'Rocket launcher', price: 1200, dmg: 90, delay: 2000, pellets: 6, spread: 0, auto: false, color: 0x4d7c0f, len: 0.56, splash: 3 },
+  { name: 'Double barrel', price: 500, dmg: 12, delay: 700, pellets: 14, spread: 0.17, auto: false, color: 0x9a9a9a, len: 0.4 },
+  { name: 'Laser rifle', price: 850, dmg: 22, delay: 150, pellets: 1, spread: 0, auto: true, color: 0xff006e, len: 0.56 },
+  { name: 'Slingshot', price: 100, dmg: 35, delay: 800, pellets: 1, spread: 0, auto: false, color: 0xd00000, len: 0.02 },
+  { name: 'Auto shotgun', price: 1100, dmg: 9, delay: 350, pellets: 7, spread: 0.1, auto: true, color: 0x2a9d8f, len: 0.43 }
+];
+
+const server = http.createServer((req, res) => {
+  const file = req.url.split('?')[0].endsWith('/models.json') ? 'models.json' : 'index.html';
+  if (!fs.existsSync(path.join(__dirname, file))) {
+    res.writeHead(404, { 'Content-Type': 'text/plain' });
+    return res.end(file + ' is missing from ' + __dirname);
+  }
+  res.writeHead(200, { 'Content-Type': file === 'index.html' ? 'text/html; charset=utf-8' : 'application/json' });
+  fs.createReadStream(path.join(__dirname, file)).on('error', () => res.end()).pipe(res);
+});
+const wss = new WebSocketServer({ server });
+const players = new Map();
+let nextId = 1;
+
+const send = (ws, m) => ws.readyState === 1 && ws.send(JSON.stringify(m));
+const all = (m, from) => players.forEach(o => o !== from && o.room === from.room && send(o.ws, m));
+const count = room => [...players.values()].filter(o => o.room === room).length;
+
+// Saved progress: money, guns, loadout, mastery, rank and head-to-head records
+const FILE = path.join(__dirname, 'profiles.json');
+let db = {};
+try { db = JSON.parse(fs.readFileSync(FILE)); } catch {}
+const save = () => fs.writeFileSync(FILE, JSON.stringify(db));
+const rival = prof => {
+  const r = Object.values(prof.vs).sort((a, b) => b.w + b.l - a.w - a.l)[0];
+  return r ? `Rival ${r.name}: ${r.w}-${r.l}` : 'No rival yet';
+};
+const view = p => ({ id: p.id, side: p.side, hp: p.hp, score: p.score, note: p.note, ...p.prof, vs: undefined, rival: rival(p.prof) });
+const roster = () => {
+  const counts = [0, 1, 2, 3].map(count);
+  players.forEach(o => send(o.ws, { t: 'roster', counts, players: [...players.values()].filter(x => x.room === o.room).map(view) }));
+};
+
+function join(ws, token) {
+  const key = 'u_' + String(token).slice(0, 40);
+  db[key] ||= { name: 'P' + Math.floor(1000 + Math.random() * 9000), money: 0, kills: 0, rating: 1000, owned: [0], gun: 0, alt: 0, mastery: {}, vs: {} };
+  const p = { id: nextId++, ws, key, prof: db[key], room: -1, side: 0, hp: 100, score: 0, last: 0, note: '' };
+  players.set(p.id, p);
+  send(ws, { t: 'welcome', id: p.id, guns: GUNS });
+  roster();
+  return p;
+}
+// If everyone left in a match is on one team, move one across so they can still fight
+function balance(room) {
+  const inside = [...players.values()].filter(o => o.room === room);
+  if (room < 0 || inside.length < 2 || inside.some(o => o.side !== inside[0].side)) return;
+  const o = inside[inside.length - 1];
+  o.side = 1 - o.side;
+  send(o.ws, { t: 'room', room, side: o.side });
+}
+// Move between the lobby (-1) and the four matches
+function move(p, room) {
+  if (room === p.room || ![-1, 0, 1, 2, 3].includes(room) || (room >= 0 && count(room) >= 8)) return;
+  const sides = [0, 0];
+  players.forEach(o => {
+    if (o.room === p.room || o.room === room) o.score = 0;
+    if (o.room === room) sides[o.side]++;
+  });
+  const from = p.room;
+  Object.assign(p, { room, side: sides[0] <= sides[1] ? 0 : 1, hp: 100, score: 0 });
+  send(p.ws, { t: 'room', room, side: p.side });
+  balance(from);
+  roster();
+}
+function note(p, text) {
+  p.note = text;
+  setTimeout(() => { p.note = ''; roster(); }, 5000);
+}
+function kill(p, v) {
+  const a = p.prof, b = v.prof;
+  a.money += 100;
+  a.kills++;
+  a.mastery[a.gun] = (a.mastery[a.gun] || 0) + 1;
+  (a.vs[v.key] ||= { name: b.name, w: 0, l: 0 }).w++;
+  (b.vs[p.key] ||= { name: a.name, w: 0, l: 0 }).l++;
+  // Ranked 1v1: first to 5 while only two players are in
+  if (count(p.room) === 2 && ++p.score >= 5) {
+    const d = Math.round(32 * (1 - 1 / (1 + 10 ** ((b.rating - a.rating) / 400))));
+    a.rating += d;
+    b.rating -= d;
+    p.score = v.score = 0;
+    note(p, 'Duel won! +' + d);
+    note(v, 'Duel lost -' + d);
+  }
+  save();
+  send(v.ws, { t: 'killed', by: p.id });
+  const room = v.room;
+  setTimeout(() => { if (v.room !== room) return; v.hp = 100; roster(); send(v.ws, { t: 'spawn' }); }, 3000);
+}
+
+wss.on('connection', ws => {
+  let p;
+  ws.on('error', () => {}); // a bad connection must not crash the server
+  ws.on('message', raw => {
+    let m;
+    try { m = JSON.parse(raw); } catch { return; }
+    if (!m) return;
+    if (!p) { if (m.t === 'hello') p = join(ws, m.token); return; }
+    if (m.t === 'pose') return all({ t: 'pose', id: p.id, head: m.head, hand: m.hand }, p);
+    if (m.t === 'pick') {
+      const g = GUNS[m.gun], own = p.prof;
+      if (!g) return;
+      if (!own.owned.includes(m.gun)) {
+        if (own.money < g.price) return;
+        own.money -= g.price;
+        own.owned.push(m.gun);
+      }
+      if (m.gun !== own.gun) { own.alt = own.gun; own.gun = m.gun; }
+      save();
+      roster();
+    }
+    if (m.t === 'swap') {
+      const own = p.prof;
+      [own.gun, own.alt] = [own.alt, own.gun];
+      roster();
+    }
+    if (m.t === 'ability') {
+      if (m.name === 'Shield') p.shield = Date.now() + 3000;
+      all({ t: 'ability', name: m.name, at: m.at, id: p.id }, p);
+    }
+    if (m.t === 'join') move(p, m.room);
+    if (m.t === 'shot') {
+      const g = GUNS[p.prof.gun], now = Date.now();
+      if (p.room < 0 || p.hp <= 0 || now - p.last < g.delay * 0.8) return;
+      p.last = now;
+      all({ t: 'tracer', from: m.from, to: m.to }, p);
+      let left = g.pellets;
+      for (const [id, n] of Object.entries(m.hits || {})) {
+        const v = players.get(Number(id)), count = Math.min(left, n | 0);
+        if (!v || v.room !== p.room || v.side === p.side || v.hp <= 0 || count <= 0 || v.shield > Date.now()) continue;
+        left -= count;
+        v.hp = Math.max(0, v.hp - g.dmg * count);
+        if (g.slow) send(v.ws, { t: 'slow' });
+        if (v.hp === 0) kill(p, v);
+      }
+      if (left < g.pellets) roster();
+    }
+  });
+  ws.on('close', () => {
+    if (!p) return;
+    players.delete(p.id);
+    balance(p.room);
+    players.forEach(o => { if (o.room === p.room) o.score = 0; });
+    roster();
+  });
+});
+
+const port = process.env.PORT || 3000;
+server.listen(port, () => console.log('Game running at http://localhost:' + port));
